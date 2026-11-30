@@ -19,8 +19,10 @@ to add the "typical participant" build and the "About you" questions (about_you)
 Standard library only.
 """
 import argparse
+import base64
 import csv
 import hashlib
+import hmac
 import http.server
 import io
 import json
@@ -148,12 +150,20 @@ class Study:
             return '', None, 'This study link is not valid. Please check that you copied all of it.'
         return study or '', None, None
 
+    def token(self, pid):
+        """A per-session ownership token: HMAC(admin key, "pzb1:" + pid), base64url, 24 chars. Stateless (no database
+        read); the participant's page keeps it beside the pid and sends it to resume with content or to save. An invite
+        session needs none (its pid is itself a secret). Matches cloudflare/src/worker.js sessionToken."""
+        sig = hmac.new(self.key.encode(), ('pzb1:' + (pid or '')).encode(), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(sig).decode().rstrip('=')[:24]
+
     def new_session(self, pid, group, cond, invite='', study='', source=''):
         """Start (or resume) a participant: assigns a condition in turn when the study lists any. A personal invite
-        link is the participant's id, so opening it again (on any device) resumes the same session."""
+        link is the participant's id, so opening it again (on any device) resumes the same session. Returns
+        (record, created): created is True when this call made the session (so the caller owns it)."""
         study, inv, err = self.resolve(invite, study)
         if err:
-            return {'error': err}
+            return {'error': err}, False
         with LOCK:
             if inv:
                 pid, group, source = invite, inv['grp'], inv['source']
@@ -161,16 +171,19 @@ class Study:
             rec = self.store.get(pid)
             if rec is not None and not inv and rec.get('study', '') != study:     # an id from another study: start afresh
                 pid, rec = 'P' + secrets.token_hex(4), None
+            created = rec is None
             if rec is None:
                 conds = load_study(study).get('conditions') or []
                 if not cond and conds:
                     cond = self.store.next_condition(study, conds)
                 self.store.create(pid, study, group or '', source or '', invite if inv else '', cond or '')
                 rec = self.store.get(pid)
-            return rec
+            return rec, created
 
-    def save(self, pid, fields, stage):
-        return PID_RE.match(pid or '') is not None and self.store.save(pid, fields, stage)
+    def save(self, pid, fields, stage, rt=''):
+        if not (pid and PID_RE.match(pid)):
+            return False
+        return self.store.save(pid, fields, stage, {'rt': rt or '', 'expected': self.token(pid)})
 
     def methods_page(self):
         """The Methods page, rebuilt whenever the analysis code is newer than the last copy."""
@@ -521,15 +534,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if route == '/study.json':
             sid, _, _ = self.study.resolve(self.arg('i'), self.arg('study'))
             s = load_study(sid)
-            return self.send(200, json.dumps({k: s.get(k) for k in STUDY_KEYS if k not in ('conditions', 'groups')}), 'application/json')
+            # completion_redirect (may hold a reward/completion code) is returned by /api/start to a session's owner, not here
+            return self.send(200, json.dumps({k: s.get(k) for k in STUDY_KEYS if k not in ('conditions', 'groups', 'completion_redirect')}), 'application/json')
         if route == '/api/start':
             g = self.arg
-            rec = self.study.new_session(g('pid') or g('PROLIFIC_PID'), g('group'), g('cond'), g('i'), g('study'), g('source'))
+            rec, created = self.study.new_session(g('pid') or g('PROLIFIC_PID'), g('group'), g('cond'), g('i'), g('study'), g('source'))
             if 'error' in rec:
                 return self.send(200, json.dumps({'error': rec['error']}), 'application/json')
+            # the caller owns this session when they just created it, when it is an invite session (its pid is the
+            # secret), or when they present its token. Otherwise an existing id is answered like a fresh start.
+            tok = self.study.token(rec['pid'])
+            authed = created or bool(rec.get('invite')) or (g('rt') != '' and secrets.compare_digest(g('rt'), tok))
+            if not authed:
+                return self.send(200, json.dumps({'pid': rec['pid'], 'cond': rec.get('cond', ''), 'stage': 'intro',
+                                                  'counts': '', 'restarts': '0', 'answered': False, 'rt': tok}), 'application/json')
             return self.send(200, json.dumps({'pid': rec['pid'], 'cond': rec.get('cond', ''), 'stage': rec.get('stage', 'intro'),
                                               'counts': rec.get('pz_counts', ''), 'restarts': str(rec.get('restarts') or 0),
-                                              'answered': bool(rec.get('pzf_data'))}), 'application/json')   # answered: the questions (wherever they came)
+                                              'answered': bool(rec.get('pzf_data')), 'rt': tok,
+                                              'completion_redirect': load_study(rec.get('study', '')).get('completion_redirect', '')}), 'application/json')
         if not route.startswith('/admin'):
             return self.send(404, 'Not found', 'text/plain')
         scope = self.scope()
@@ -632,8 +654,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = self.body_json()
             if not isinstance(body, dict) or not isinstance(body.get('fields'), dict):
                 return self.send(400, '{"ok":false}', 'application/json')
-            ok = self.study.save(body.get('pid'), body['fields'], body.get('stage'))
-            return self.send(200 if ok else 404, json.dumps({'ok': ok}), 'application/json')
+            res = self.study.save(body.get('pid'), body['fields'], body.get('stage'), body.get('rt', ''))
+            if res == 'denied':                          # knows the id but not the session token: not the owner
+                return self.send(403, json.dumps({'ok': False}), 'application/json')
+            return self.send(200 if res else 404, json.dumps({'ok': bool(res)}), 'application/json')
         if not route.startswith('/admin'):
             return self.send(404, 'Not found', 'text/plain')
         scope = self.scope()

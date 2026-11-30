@@ -14,6 +14,23 @@ import { Router } from './router.js';
 
 const PID_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const MAX_BODY = 2_000_000;
+
+// A per-session ownership token: HMAC(ADMIN_KEY, "pzb1:" + pid), base64url, first 24 chars. Stateless, so it costs one
+// HMAC and no database read. The participant's page keeps it beside the pid (sessionStorage) and sends it to resume a
+// session with its content or to save to it; an invite session needs none (its pid is itself a 30^8 secret). Without
+// it, knowing only a participant id (e.g. a Prolific id) tells nobody that id's progress and lets nobody overwrite it.
+let HMAC_KEY = null, HMAC_FOR = null;
+async function sessionToken(env, pid) {
+  const secret = env.ADMIN_KEY || '';
+  if (HMAC_FOR !== secret) {
+    HMAC_KEY = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    HMAC_FOR = secret;
+  }
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', HMAC_KEY, new TextEncoder().encode('pzb1:' + pid)));
+  let s = '';
+  for (let i = 0; i < sig.length; i++) s += String.fromCharCode(sig[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '').slice(0, 24);
+}
 // R2 is the only part that bills by use (Workers and D1 on the free plan just stop at their limits): the Worker keeps
 // R2 under its free tier (10 GB stored, 1 million writes and 10 million reads a month) with HARD CAPS. The vars
 // R2_LIMIT_BYTES, R2_WRITES_PER_MONTH and R2_READS_PER_MONTH can only lower them. If the counters cannot be read or
@@ -203,14 +220,23 @@ class Request_ {
     if (!rec && (await this.store.size(study)) > limits(this.env).db) {
       return json({ error: 'This study is not taking new participants at the moment. Thank you for your interest.' });   // the data cap
     }
+    let created = false;
     if (!rec) {
       const conds = loadStudy(study).conditions || [];
       if (!cond && conds.length) cond = await this.store.nextCondition(study, conds);
       await this.store.create(pid, study, group || '', source || '', inv ? g('i') : '', cond || '');
       rec = await this.store.get(pid);
+      created = true;
+    }
+    // the caller owns this session when they just created it, when it is an invite session (its pid is the secret), or
+    // when they present its token. Otherwise an existing id is answered like a fresh start: its progress stays hidden.
+    const tok = await sessionToken(this.env, rec.pid);
+    const authed = created || !!rec.invite || (g('rt') ? sameKey(g('rt'), tok) : false);
+    if (!authed) {
+      return json({ pid: rec.pid, cond: rec.cond || '', stage: 'intro', counts: '', restarts: '0', answered: false, rt: tok });
     }
     return json({ pid: rec.pid, cond: rec.cond || '', stage: rec.stage || 'intro', counts: rec.pz_counts || '', restarts: String(rec.restarts || 0),
-      answered: !!rec.pzf_data });   // answered: the questions (wherever they came)
+      answered: !!rec.pzf_data, rt: tok, completion_redirect: loadStudy(study).completion_redirect || '' });   // answered: the questions (wherever they came)
   }
 
   async save() {
@@ -221,7 +247,10 @@ class Request_ {
     if (!body || typeof body !== 'object' || !body.fields || typeof body.fields !== 'object') return json({ ok: false }, 400);
     if (!PID_RE.test(body.pid || '')) return json({ ok: false }, 404);
     if (await limited(this.env.SAVE_LIMIT, body.pid)) return json({ ok: false }, 429);   // a session saves about once a second at most
-    const res = await this.store.save(body.pid, body.fields, body.stage);
+    // only the session's owner may write to it: an invite session (pid is the secret) or the token from /api/start.
+    // One HMAC, no extra database read (store.save already fetches the row and checks the invite column).
+    const res = await this.store.save(body.pid, body.fields, body.stage, { rt: body.rt || '', expected: await sessionToken(this.env, body.pid) });
+    if (res.denied) return json({ ok: false }, 403);
     if (res.finishedNow) this.ctx.waitUntil(this.queueBuild());   // the data is the trigger: no schedules, no polling here
     return json({ ok: res.ok }, res.ok ? 200 : 404);
   }
@@ -512,7 +541,9 @@ class Request_ {
     if (p === '/study.json') {
       const [sid] = await this.resolve(this.arg('i'), this.arg('study'));
       const s = loadStudy(sid);
-      return json(Object.fromEntries(STUDY_KEYS.filter((k) => k !== 'conditions' && k !== 'groups').map((k) => [k, s[k] === undefined ? null : s[k]])));
+      // completion_redirect is left out here (it can hold a reward/completion code): it is returned by /api/start to a
+      // caller who owns the session, so the participant's page still redirects at the end
+      return json(Object.fromEntries(STUDY_KEYS.filter((k) => !['conditions', 'groups', 'completion_redirect'].includes(k)).map((k) => [k, s[k] === undefined ? null : s[k]])));
     }
     if (p === '/robots.txt') return new Response(ROBOTS, { headers: headers('text/plain; charset=utf-8', { 'Cache-Control': 'public, max-age=86400' }) });
     if (p === '/api/start') {

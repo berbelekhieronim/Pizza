@@ -64,14 +64,33 @@ def run(*args):
     return r.returncode == 0
 
 
+# The session token the participant page carries (server/participate.html): /api/start returns it, /api/save needs it
+# for a non-invite session. The tests keep the call sites simple by caching it here, by pid, exactly as the page does.
+_RT = {}
+
+
 def http(method, url, body=None):
+    if method == 'POST' and url.endswith('/api/save') and isinstance(body, dict) and 'rt' not in body and body.get('pid') in _RT:
+        body = dict(body, rt=_RT[body['pid']])
+    if method == 'GET' and '/api/start' in url and 'rt=' not in url:   # resume like the page does: present the token
+        m = re.search(r'[?&]pid=([^&]+)', url)
+        if m and m.group(1) in _RT:
+            url += '&rt=' + _RT[m.group(1)]
     req = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={'Content-Type': 'application/json'} if body is not None else {})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return r.status, r.read()
+            status, data = r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        status, data = e.code, e.read()
+    if method == 'GET' and '/api/start' in url:
+        try:
+            d = json.loads(data)
+            if d.get('pid') and d.get('rt'):
+                _RT[d['pid']] = d['rt']
+        except (ValueError, AttributeError):
+            pass
+    return status, data
 
 
 def settings_checks(base, key, who):
@@ -135,6 +154,19 @@ def save_order_checks(base, key, who):
     check(kept and got['record'].get('pz_summary') == old and got['row'].get('status') == 'analysed',
           who + 'saves: an older save arriving late changes nothing, a reload\'s save counts, and a pizza past the build counts as submitted although its last save was lost')
     return pid
+
+
+def ownership_checks(base, who):
+    """Security: a participant id alone (no session token) must not read another session's progress or write to it.
+    Only the owner — who has the token from /api/start, or an invite link whose id is itself the secret — can."""
+    rt = json.loads(http('GET', base + '/api/start?study=tests&pid=OWNV1')[1]).get('rt')
+    http('POST', base + '/api/save', {'pid': 'OWNV1', 'rt': rt, 'stage': 'build', 'fields': {'pz_counts': 'pep:5 oli:2', 'pzf_data': '{}'}})
+    peek = json.loads(http('GET', base + '/api/start?study=tests&pid=OWNV1&rt=')[1])                 # attacker: pid + study, no token
+    forge = http('POST', base + '/api/save', {'pid': 'OWNV1', 'rt': 'wrong', 'stage': 'done', 'fields': {'pz_counts': 'HACKED'}})
+    owner = json.loads(http('GET', base + '/api/start?study=tests&pid=OWNV1&rt=' + rt)[1])            # owner with the token
+    check(bool(rt) and peek.get('counts') == '' and peek.get('answered') is False and forge[0] == 403
+          and owner.get('counts') == 'pep:5 oli:2' and owner.get('answered') is True,
+          who + 'a participant id without its session token reveals no progress and cannot be written to; the owner with the token still can')
 
 
 def neuro_filter_checks(base, key, who):
@@ -333,6 +365,7 @@ def cloudflare_checks(tmp, fields):
               '"Build reports" on a study\'s page builds that study only (not "all" or the other studies)' + ('' if r.returncode == 0 else ' - ' + r.stderr[-300:]))
         save_order_checks(base, key, 'Worker: ')         # last: these add sessions
         neuro_filter_checks(base, key, 'Worker: ')
+        ownership_checks(base, 'Worker: ')
         # the databases: pilot-asd's sessions and links are in its own database, the rest in the main one; the
         # researcher page sees both; its overview stays far below the free plan's 50 queries per request
         def d1(name, sql):
@@ -1003,6 +1036,7 @@ def main():
                   'a pending pizza (not finished, saved in the last 24 hours) is listed with those in progress; after 24 hours without a save it is abandoned and folded')
             save_order_checks(base, 'smoke-key', '')         # last: these add sessions
             neuro_filter_checks(base, 'smoke-key', '')
+            ownership_checks(base, '')
         finally:
             srv.terminate()
             srv.wait(timeout=10)

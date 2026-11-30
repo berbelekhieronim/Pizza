@@ -5,6 +5,21 @@ matched to the format below. Add an entry for every change that reaches particip
 
 ## Unreleased
 
+**Security: a session belongs to the browser that started it (both servers; the invite-based pilot is unchanged).**
+- Before, `/api/start` and `/api/save` trusted the participant id alone. Anyone who knew an id (for a Prolific study the
+  id *is* the Prolific id, which is externally known) could, with no researcher key, read that session's condition and
+  topping counts, confirm the person was in the study, or overwrite their pizza and answers.
+- Now each session has a stateless token: `HMAC(admin key, "pzb1:" + pid)`, base64url, 24 chars — one HMAC, no extra
+  database read, so no added latency. `/api/start` returns it; the participant page keeps it beside the id
+  (`sessionStorage`) and sends it to resume a session's content or to save. A resume without the token is answered like
+  a brand-new start (no progress revealed, so a known id is not a membership oracle); a save without it is refused
+  (403). An **invite** session needs no token — its id is itself a 30⁸ secret — so the pilot and cross-device invite
+  resume are untouched. Works with cookies blocked (the token travels like the id, not as a cookie).
+- `completion_redirect` (which can hold a reward/completion code) is no longer in the public `/study.json`; `/api/start`
+  returns it to the session's owner, so the page still redirects at the end.
+- `worker.js` `sessionToken` == `server.py` `Study.token`; `store.save` takes the invite column + token and refuses a
+  write it does not own. Smoke test: a known id without its token reveals nothing and cannot be written; the owner can.
+
 **Cloudflare: one database per project, inside the free plan (the task is unchanged; the pilot stays where it is).**
 - A study can keep its sessions and personal links in a D1 database of its own (`"database": "DB_<NAME>"` in
   `server/study.json`, before its first participant); `deploy.py` creates it (in the EU), applies the migrations and

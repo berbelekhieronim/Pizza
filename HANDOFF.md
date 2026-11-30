@@ -155,6 +155,16 @@ push, check the GitHub Actions run, and republish the demo artifact.
   study's current look (switching it switches them all); each pizza still records what its participant saw.
 - **One crust for every base.** The 20 sauce × cheese bases are layers on one dough photo (sauce, then cheese), not 20
   separate photos, so changing the sauce or cheese never changes the crust or the pizza's size.
+- **A session is owned by the browser that started it** (security hardening). `/api/start` / `/api/save` used to trust
+  the participant id alone → anyone who knew an id (a Prolific id is externally known) could read that session's
+  condition + topping counts, confirm study membership, or overwrite it, with no researcher key. Fix: a stateless
+  per-session token `HMAC(admin key, "pzb1:"+pid)` (one HMAC, no DB read → no latency), returned by `/api/start`, kept
+  in `sessionStorage` beside the id, required to resume content or save. Unauthed resume looks like a fresh start (no
+  membership oracle); unauthed save → 403. **Invite sessions need no token** (the id is a 30⁸ secret), so the
+  invite-based pilot is byte-for-byte unchanged. `completion_redirect` dropped from public `/study.json` (owner-only via
+  `/api/start`). `worker.js sessionToken` == `server.py Study.token`. Future Prolific/known-id studies get the full
+  protection. Not fixed (accepted): the per-IP start limit still allows some id probing; a stronger per-id limit was
+  skipped to avoid a KV round-trip per request.
 - **One D1 database per project, free plan only** (user: "stay inside the free limits"). Chosen over Durable Objects:
   on the free plan they add 100k requests/day of their own (each Worker → object call is one) and other tooling; D1
   needs no extra requests and has 7-day Time Travel. Limits (checked 2026-11-20): 10 databases, 500 MB each, 5 GB, 50
@@ -249,6 +259,7 @@ push, check the GitHub Actions run, and republish the demo artifact.
 ## Session log
 
 | date | session | what was done |
+| 2026-11-30 | Claude Code (cloud) | Security: per-session ownership token (stateless HMAC) gates resume-with-content and save on both servers; invite pilot unchanged; completion_redirect out of public study.json; ownership smoke check; no VERSION/data change |
 | 2026-11-20 | Claude Code (cloud) | Cloudflare: a D1 database per project (router.js, deploy.py, free-plan guards, smoke test with pilot-asd in its own D1); Settings switches; plan updated with the decisions (docs/PLAN.html) |
 | 2026-11-20 | Claude Code (cloud) | Settings tab: review before saving, required reason once people took part, history of changes (meta setlog:<layer>, both servers, smoke-tested), unsaved-changes bar, live question check; photos fitted to the drawn footprints; docs/PLAN.html (architecture, methodology, UX plan, Polish) |
 | 2026-11-20 | Claude Code (cloud) | 0.20.0: the realistic look in photographs (images/real: 134 topping cut-outs, dough + 3 sauce + 4 cheese layers, board; Canva-generated, cut out locally); every picture follows the project's look (researcher page, reports via /study.json); both servers serve /images/real; photo fallback to the painted look |

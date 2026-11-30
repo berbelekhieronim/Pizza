@@ -101,7 +101,7 @@ export class Router {
     if (st !== this.control) await this.control.setMeta('home:' + pid, study);
     return st.create(pid, study, grp, source, invite, cond);
   }
-  async save(pid, fields, stage) { return (await this.home(pid)).save(pid, fields, stage); }
+  async save(pid, fields, stage, auth) { return (await this.home(pid)).save(pid, fields, stage, auth); }
   async setInclusion(pid, value, study = null) { return (await this.home(pid)).setInclusion(pid, value, study); }
   async syncSynthetic(study, add, keep, version) {
     const r = await this.of(study).syncSynthetic(study, add, keep, version);

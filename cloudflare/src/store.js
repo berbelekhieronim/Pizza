@@ -69,6 +69,15 @@ export function now() {
   return new Date().toISOString().slice(0, 19) + 'Z';
 }
 
+export function ctEq(a, b) {
+  // constant-time string compare (worker.js sameKey, server.py secrets.compare_digest), for the session token
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = new TextEncoder().encode(a), y = new TextEncoder().encode(b);
+  let d = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) d |= (x[i] || 0) ^ (y[i] || 0);
+  return d === 0;
+}
+
 function isoSeconds(a, b) {
   const t0 = Date.parse((a || '').slice(0, 19) + 'Z'), t1 = Date.parse((b || '').slice(0, 19) + 'Z');
   return Number.isFinite(t0) && Number.isFinite(t1) ? (t1 - t0) / 1000 : null;
@@ -122,12 +131,14 @@ export class Store {
     return conds[(parseInt(row.v, 10) - 1) % conds.length];
   }
 
-  async save(pid, fields, stage) {
+  async save(pid, fields, stage, auth) {
     // merges fields into a session (names like pz_final, string values) and records where they are; returns
-    // {ok, finishedNow}
+    // {ok, finishedNow} (or {ok:false, denied:true} when the caller does not own the session)
     const clean = Object.fromEntries(Object.entries(fields).filter(([k, v]) => FIELD_RE.test(k) && k !== 'inclusion' && typeof v === 'string'));
-    const row = await this.db.prepare('SELECT started, finished, stage FROM sessions WHERE pid = ?').bind(pid).first();
+    const row = await this.db.prepare('SELECT started, finished, stage, invite FROM sessions WHERE pid = ?').bind(pid).first();
     if (!row) return { ok: false };
+    // ownership: an invite session's pid is itself the secret; otherwise the caller must present the session token
+    if (!(row.invite ? true : (auth && auth.rt && ctEq(auth.rt, auth.expected)))) return { ok: false, denied: true };
     // a save older than one already stored from the same page (they can arrive out of order) changes nothing
     // (store.py stale_save; save_seq = "<page load id>:<count>" from participate.html)
     if (clean.save_seq) {

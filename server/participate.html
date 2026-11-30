@@ -70,7 +70,7 @@
     return;
   }
   var params = new URLSearchParams(location.search);
-  var S = { pid: null, cond: '', fields: {}, stage: 'intro', study: {} };
+  var S = { pid: null, rt: '', cond: '', fields: {}, stage: 'intro', study: {} };
   // the page's own words, in the study's language (study.json "lang"); the task brings its own (pizza-builder.js LANG)
   var WORDS = {
     en: { next: 'Next \u2192', saveFail: 'Could not save just now; it will try again.', offline: 'Connection lost; your answers are kept and will be sent when it is back.',
@@ -124,7 +124,7 @@
     if (pending) { again = true; return; }
     S.fields.save_seq = LOAD + ':' + (++seq);
     var snap = {}; for (var k in S.fields) snap[k] = S.fields[k];
-    var body = JSON.stringify({ pid: S.pid, stage: S.stage, fields: snap });
+    var body = JSON.stringify({ pid: S.pid, rt: S.rt, stage: S.stage, fields: snap });
     pending = true;
     function after(ok) {
       pending = false;
@@ -152,7 +152,7 @@
     var fresh = {}, any = false;
     for (var k in S.fields) if (acked[k] !== S.fields[k]) { fresh[k] = S.fields[k]; any = true; }
     if (any) { S.fields.save_seq = fresh.save_seq = LOAD + ':' + (++seq); }
-    var body = JSON.stringify({ pid: S.pid, stage: S.stage, fields: fresh });
+    var body = JSON.stringify({ pid: S.pid, rt: S.rt, stage: S.stage, fields: fresh });
     function beacon() { try { return !!(navigator.sendBeacon && navigator.sendBeacon('api/save', new Blob([body], { type: 'application/json' }))); } catch (e) { return false; } }
     if (new Blob([body]).size < 60000) {     // bytes, not characters (Polish letters take two)
       try {
@@ -426,7 +426,8 @@
   // at once, e.g. a computer lab) is tried again for about two minutes, with a note, before giving up.
   function start(ts, nocheck) {
     var q = new URLSearchParams({ pid: link.i ? '' : (params.get('pid') || params.get('PROLIFIC_PID') || stored('pz-pid') || ''),
-      group: params.get('group') || '', cond: params.get('cond') || '', i: link.i, study: link.study, source: link.source, ts: ts || '', nocheck: nocheck || '' });
+      group: params.get('group') || '', cond: params.get('cond') || '', i: link.i, study: link.study, source: link.source, ts: ts || '', nocheck: nocheck || '',
+      rt: stored('pz-rt') || '' });   // the session token (set on the first start): proves this browser owns the session, to resume it or save
     var waits = [2, 4, 8, 15, 30, 60], n = 0;
     function attempt() {
       return fetch('api/start?' + q).then(function (r) {
@@ -484,6 +485,8 @@
     S.study = res[0] || {};
     words(S.study.lang, S.study.texts);
     S.pid = res[1].pid; S.cond = res[1].cond || '';
+    S.rt = res[1].rt || ''; store('pz-rt', S.rt);        // keep the session token beside the id, for saves and a later resume
+    if (res[1].completion_redirect != null) S.study.completion_redirect = res[1].completion_redirect;   // owner-only (kept out of study.json)
     S.storage = store('pz-pid', S.pid);
     if (!S.storage && !link.i && params.get('pid') !== S.pid) {     // no storage: the id in the address keeps a reload in this session
       try { var u = new URL(location.href); u.searchParams.set('pid', S.pid); history.replaceState(null, '', u.toString()); } catch (e) {}

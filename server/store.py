@@ -241,14 +241,18 @@ class Store:
             db.execute('INSERT OR REPLACE INTO meta VALUES (?, ?)', (k, str(n + 1)))
         return conds[n % len(conds)]
 
-    def save(self, pid, fields, stage):  # noqa: C901
-        """Merges fields into a session (only names like pz_final; string values) and records where they are."""
+    def save(self, pid, fields, stage, auth=None):  # noqa: C901
+        """Merges fields into a session (only names like pz_final; string values) and records where they are. Returns
+        True, False (no such session), or 'denied' (the caller does not own the session)."""
         clean = {k: v for k, v in fields.items() if isinstance(k, str) and FIELD_RE.match(k) and k != INCLUSION and isinstance(v, str)}
         t = now()
         with self.tx() as db:
-            row = db.execute('SELECT started, finished, stage FROM sessions WHERE pid = ?', (pid,)).fetchone()
+            row = db.execute('SELECT started, finished, stage, invite FROM sessions WHERE pid = ?', (pid,)).fetchone()
             if row is None:
                 return False
+            # ownership: an invite session's pid is itself the secret; otherwise the caller must present the session token
+            if not (row['invite'] or (auth and auth.get('rt') and secrets.compare_digest(auth['rt'], auth['expected']))):
+                return 'denied'
             # a save older than one already stored from the same page (they can arrive out of order) changes nothing:
             # save_seq = "<page load id>:<count>" (participate.html); another page load (a reload) always counts
             if stale_save(clean.get('save_seq'), (db.execute("SELECT value FROM fields WHERE pid = ? AND name = 'save_seq'", (pid,)).fetchone() or {'value': None})['value']):
